@@ -1,0 +1,523 @@
+<!DOCTYPE html>
+<html lang="uz">
+<head>
+<meta charset="utf-8">
+<title>3D ASCII Yolka</title>
+<meta name="claude:search" content="Animated 3D Christmas tree drawn entirely from ASCII characters on a dark canvas. The tree grows branch by branch, gets garland, baubles, fairy lights, gift boxes and a star, then spins slowly with falling snow and a Merry Christmas message. Also known as an ASCII art Christmas tree or holiday animation.">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{--bg:#070a0d;--fg:#9aa1ab;--accent:#4ade80}
+html,body{margin:0;height:100%;background:var(--bg);color:var(--fg);font-family:ui-monospace,Menlo,Consolas,monospace;overflow:hidden}
+body{display:flex;align-items:center;justify-content:center}
+canvas{display:block;touch-action:manipulation;cursor:pointer}
+#hint{position:fixed;left:0;right:0;top:6px;text-align:center;font-size:11px;opacity:.55;transition:opacity 1.5s;pointer-events:none}
+#load{position:fixed;inset:0;display:flex;align-items:center;justify-content:center;font-size:14px;background:var(--bg)}
+@media (prefers-reduced-motion:reduce){*,*::before,*::after{animation:none!important;transition:none!important}}
+</style>
+</head>
+<body>
+<canvas id="c" width="648" height="916" aria-label="3D ASCII Christmas tree animation"></canvas>
+<div id="hint">Bo'sh joy / bosish — pauza · R — qaytadan</div>
+<div id="load">Yolka tayyorlanmoqda…</div>
+<script>
+// 3D ASCII Christmas Tree — browser port of the Python (pygame + numpy) original by @pycode.hubb
+// Keys: Space / click = pause, R = restart
+"use strict";
+const TAU = Math.PI * 2;
+
+// when each part appears (seconds)
+const T_SNOW = [0.0, 0.8], T_TRUNK = [0.3, 0.9], T_NEEDLE = [0.56, 4.5];
+const T_GARLAND = [4.5, 6.74], T_BALLS = [6.74, 8.99], T_LIGHTS = [8.99, 10.23], T_GIFTS = [10.23, 12.08];
+const T_STAR = 12.99, T_MSG = 13.99, T_PULSE = 15.74, LOOP = 20.0;
+const MESSAGE = "MERRY CHRISTMAS 2026";
+
+// window, ASCII cell size and camera
+const W = 648, H = 916, CW = 4, CH = 6, COLS = Math.floor(W / CW), ROWS = Math.floor(H / CH);
+const CX = 324, GROUND_Y = 745, SCALE = 545;
+const TILT = 10 * Math.PI / 180, CAM_D = 5.0, PIVOT = 0.5;
+const cosT = Math.cos(TILT), sinT = Math.sin(TILT);
+const PIV_Y = GROUND_Y - PIVOT * cosT * SCALE;
+const ROT_SPEED = 22 * Math.PI / 180;
+const MSG_ROW = 9, HUD_Y = 892;
+const DENSITY = matchMedia("(pointer:coarse)").matches ? 2.2 : 3.3;
+const BG = [7, 10, 13];
+
+// tree shape
+const Y0 = 0.10, Y1 = 1.0, R0 = 0.46, TIERS = 5, Y_STAR = 1.04;
+
+const GREEN_D = [0.07, 0.38, 0.14], GREEN_L = [0.22, 0.78, 0.30], GREEN_BOX = [0.12, 0.55, 0.25];
+const GOLD = [1.0, 0.78, 0.25], RED = [0.86, 0.12, 0.14], SILVER = [0.85, 0.88, 0.95], BLUE = [0.20, 0.40, 0.95];
+const WHITE = [0.93, 0.96, 1.0], WARM = [1.0, 0.72, 0.32], BROWN = [0.45, 0.27, 0.12];
+
+// kinds of points: each gets its own characters (dark -> bright) and material
+const NEEDLE = 0, CONE = 1, SNOWCAP = 2, TRUNK = 3, GROUND = 4, GARLAND = 5, BALL = 6, LIGHT = 7, GIFT = 8, RIBBON = 9;
+const RAMPS = ["-=+**##%&@", ":-=+**###%", ".:-=+*oO@@", "::||||##%%", "..,,::-~~=",
+               ":~~~=**$$@", ".:oo0OO@@@", "..ooo***@@", ".:-=+#%%##", "::++++xxXX"];
+const MAT = [[0.20, 0.85, 0.0], [0.25, 0.70, 0.0], [0.45, 0.70, 0.0], [0.20, 0.70, 0.0],
+             [0.30, 0.45, 0.0], [0.30, 0.70, 0.9], [0.15, 0.75, 1.0], [0.00, 0.00, 0.0],
+             [0.20, 0.80, 0.1], [0.30, 0.70, 0.5]];
+const STILL = 0, POP = 1, DROP = 2;
+const LD_N = Math.hypot(-0.45, 0.55, 0.70);
+const LD = [-0.45 / LD_N, 0.55 / LD_N, 0.70 / LD_N];
+const HN = Math.hypot(LD[0], LD[1], LD[2] + 1);
+const HALF = [LD[0] / HN, LD[1] / HN, (LD[2] + 1) / HN];
+
+const CHARSET = " " + [...new Set(RAMPS.join("") + ".*+|-/\\'")].sort().join("");
+const CHAR_ID = {};
+[...CHARSET].forEach((c, i) => CHAR_ID[c] = i);
+const RAMP_ID = new Uint8Array(100);
+RAMPS.forEach((r, k) => [...r].forEach((c, j) => RAMP_ID[k * 10 + j] = CHAR_ID[c]));
+const MONO = 'consolas,menlo,"dejavu sans mono","courier new",monospace';
+
+// ---------- helpers ----------
+const clamp = (v, a, b) => v < a ? a : v > b ? b : v;
+const mod = (a, n) => ((a % n) + n) % n;
+const easeBack = p => 1 + 2.7 * Math.pow(p - 1, 3) + 1.7 * Math.pow(p - 1, 2);
+function dropOffset(dt) {
+  const fall = 0.8 * Math.pow(1 - clamp(dt / 0.45, 0, 1), 2);
+  const bounce = 0.05 * Math.sin(Math.PI * clamp((dt - 0.45) / 0.25, 0, 1));
+  return fall + bounce;
+}
+let seed = 7;
+function rnd() { // mulberry32
+  seed = (seed + 0x6D2B79F5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+const uni = (a, b) => a + (b - a) * rnd();
+function gauss() {
+  const u = rnd() || 1e-12;
+  return Math.sqrt(-2 * Math.log(u)) * Math.cos(TAU * rnd());
+}
+function fibSphere(n) {
+  const out = [];
+  for (let k = 0; k < n; k++) {
+    const i = k + 0.5, phi = Math.acos(1 - 2 * i / n), th = Math.PI * (1 + Math.sqrt(5)) * i;
+    out.push([Math.cos(th) * Math.sin(phi), Math.cos(phi), Math.sin(th) * Math.sin(phi)]);
+  }
+  return out;
+}
+function envelope(y) { // radius of the tree at height y: a cone made of layered skirts
+  const u = clamp((y - Y0) / (Y1 - Y0), 0, 1);
+  const tier = (u * TIERS) % 1.0;
+  return R0 * Math.pow(1 - u, 0.9) * (1 - 0.20 * tier) + 0.012;
+}
+
+// ---------- point storage ----------
+// per point (14 floats): pos3, nrm3, col3, t0, centre3, phase
+const S = 14;
+let cap = 440000, F = new Float32Array(cap * S), K = new Uint8Array(cap), M = new Uint8Array(cap), N = 0;
+function push(px, py, pz, nx, ny, nz, cr, cg, cb, kind, t0, mode, cx, cy, cz) {
+  if (N >= cap) {
+    cap *= 2;
+    const F2 = new Float32Array(cap * S); F2.set(F); F = F2;
+    const K2 = new Uint8Array(cap); K2.set(K); K = K2;
+    const M2 = new Uint8Array(cap); M2.set(M); M = M2;
+  }
+  const nl = Math.max(Math.hypot(nx, ny, nz), 1e-9), o = N * S;
+  F[o] = px; F[o + 1] = py; F[o + 2] = pz;
+  F[o + 3] = nx / nl; F[o + 4] = ny / nl; F[o + 5] = nz / nl;
+  F[o + 6] = cr; F[o + 7] = cg; F[o + 8] = cb;
+  F[o + 9] = t0;
+  F[o + 10] = cx === undefined ? px : cx; F[o + 11] = cy === undefined ? py : cy; F[o + 12] = cz === undefined ? pz : cz;
+  F[o + 13] = rnd();
+  K[N] = kind; M[N] = mode; N++;
+}
+
+let lightT0 = [];
+function build(D) {
+  const tips = [];
+  const w8 = WHITE.map(v => v * 0.8);
+
+  // snow on the ground
+  let m = Math.floor(2500 * D);
+  for (let i = 0; i < m; i++) {
+    const r = 0.55 * Math.sqrt(rnd()), a = rnd() * TAU;
+    push(r * Math.cos(a), 0.004, r * Math.sin(a), gauss() * 0.3, 1 + gauss() * 0.3, gauss() * 0.3,
+         w8[0], w8[1], w8[2], GROUND, T_SNOW[0] + (T_SNOW[1] - T_SNOW[0]) * r / 0.55, STILL);
+  }
+
+  // trunk
+  m = Math.floor(1500 * D);
+  for (let i = 0; i < m; i++) {
+    const y = rnd() * (Y0 + 0.06), phi = rnd() * TAU, c = Math.cos(phi), s = Math.sin(phi);
+    push(c * 0.05, y, s * 0.05, c, 0, s, BROWN[0], BROWN[1], BROWN[2], TRUNK,
+         T_TRUNK[0] + (T_TRUNK[1] - T_TRUNK[0]) * y / (Y0 + 0.06), STILL);
+  }
+
+  // needles: drooping branches, growing from bottom to top
+  const span = T_NEEDLE[1] - T_NEEDLE[0] - 0.4;
+  for (let i = 0; i < 26; i++) {
+    const y = (Y0 + 0.02) + ((Y1 - 0.04) - (Y0 + 0.02)) * i / 25;
+    const u = (y - Y0) / (Y1 - Y0), R = envelope(y) + 0.03, nb = Math.floor(5 + 11 * (1 - u));
+    for (let b = 0; b < nb; b++) {
+      const a = TAU * (b + 0.5 * rnd()) / nb + i * 0.77, L = R * uni(0.85, 1.05);
+      const n = Math.floor((40 + 420 * L) * D);
+      const dx = Math.cos(a), dz = Math.sin(a), sx = -Math.sin(a), sz = Math.cos(a);
+      for (let k = 0; k < n; k++) {
+        const s = Math.pow(rnd(), 0.7), side = (0.015 + 0.07 * s) * gauss();
+        const px = s * L * dx + side * sx, pz = s * L * dz + side * sz;
+        const py = y - 0.14 * L * s * s + 0.012 * gauss(); // droop
+        const nx = dx * 0.8 + 0.35 * gauss(), ny = 0.55 + 0.35 * gauss(), nz = dz * 0.8 + 0.35 * gauss();
+        const mix = rnd() * (0.6 + 0.4 * s);
+        const t0 = T_NEEDLE[0] + span * u + 0.4 * s;
+        if (s > 0.55 && rnd() < 0.10 * s) {
+          push(px, py, pz, nx, ny, nz, WHITE[0], WHITE[1], WHITE[2], SNOWCAP, t0, STILL);
+        } else {
+          push(px, py, pz, nx, ny, nz,
+               GREEN_D[0] * (1 - mix) + GREEN_L[0] * mix, GREEN_D[1] * (1 - mix) + GREEN_L[1] * mix,
+               GREEN_D[2] * (1 - mix) + GREEN_L[2] * mix, NEEDLE, t0, STILL);
+        }
+      }
+      tips.push([dx * L * 0.97, y - 0.13 * L, dz * L * 0.97, u]);
+    }
+  }
+
+  // inner cone fills the gaps between branches
+  m = Math.floor(20000 * D);
+  for (let i = 0; i < m; i++) {
+    const y = Y0 + rnd() * (Y1 - Y0), phi = rnd() * TAU, r = 0.72 * envelope(y);
+    const c = Math.cos(phi), s = Math.sin(phi);
+    push(c * r, y, s * r, c, 0.3, s, GREEN_D[0] * 0.8, GREEN_D[1] * 0.8, GREEN_D[2] * 0.8, CONE,
+         T_NEEDLE[0] + span * (y - Y0) / (Y1 - Y0) - 0.1, STILL);
+  }
+
+  // gold garland spiral
+  const G = Math.floor(2600 * D);
+  for (let rep = 0; rep < 3; rep++) {
+    for (let i = 0; i < G; i++) {
+      const u = i / (G - 1), yg = Y0 + 0.10 + (Y1 - Y0 - 0.20) * u, ag = TAU * 3.6 * u, rg = envelope(yg) + 0.035;
+      const ca = Math.cos(ag), sa = Math.sin(ag);
+      push(ca * rg + 0.008 * gauss(), yg - 0.035 * Math.abs(Math.sin(ag * 2.5)) + 0.008 * gauss(), sa * rg + 0.008 * gauss(),
+           ca + 0.6 * gauss(), 0.3 + 0.6 * gauss(), sa + 0.6 * gauss(),
+           GOLD[0], GOLD[1], GOLD[2], GARLAND, T_GARLAND[0] + (T_GARLAND[1] - T_GARLAND[0]) * u, STILL);
+    }
+  }
+
+  // baubles
+  const sphere = fibSphere(Math.floor(90 * D));
+  const palette = [...Array(11).fill(RED), ...Array(5).fill(GOLD), ...Array(2).fill(SILVER), ...Array(2).fill(BLUE)];
+  for (let k = 0; k < 36; k++) {
+    const u = (k + rnd()) / 36, y = Y0 + 0.06 + u * (Y1 - Y0 - 0.16), a = k * 2.39996 + rnd() * 0.4;
+    const e = envelope(y) + 0.01, cx = Math.cos(a) * e, cy = y - 0.02, cz = Math.sin(a) * e;
+    const rad = 0.026 + 0.016 * (1 - u), col = palette[Math.floor(rnd() * palette.length)];
+    const t0 = T_BALLS[0] + (T_BALLS[1] - T_BALLS[0] - 0.35) * u;
+    for (const p of sphere) {
+      push(cx + p[0] * rad, cy + p[1] * rad, cz + p[2] * rad, p[0], p[1], p[2], col[0], col[1], col[2], BALL, t0, POP, cx, cy, cz);
+    }
+  }
+
+  // fairy lights on the branch tips
+  const order = tips.map((_, i) => i);
+  for (let i = order.length - 1; i > 0; i--) { const j = Math.floor(rnd() * (i + 1)); [order[i], order[j]] = [order[j], order[i]]; }
+  const colours = [...Array(6).fill(WARM), ...Array(2).fill(WHITE), RED, BLUE];
+  lightT0 = [];
+  for (const j of order.slice(0, 170)) {
+    const [tx, ty, tz, u] = tips[j];
+    const t0 = T_LIGHTS[0] + (T_LIGHTS[1] - T_LIGHTS[0] - 0.3) * u + 0.2 * rnd();
+    const bulb = fibSphere(6), col = colours[Math.floor(rnd() * colours.length)];
+    for (const p of bulb) push(tx + p[0] * 0.008, ty + p[1] * 0.008, tz + p[2] * 0.008, p[0], p[1], p[2], col[0], col[1], col[2], LIGHT, t0, STILL);
+    lightT0.push(t0);
+  }
+
+  // gift boxes with ribbons and bows
+  const gifts = [[0.3, 0.42, 0.17, 0.13, 0.15, 0.4, RED, GOLD],
+                 [1.4, 0.46, 0.12, 0.10, 0.12, 1.0, WHITE, RED],
+                 [2.4, 0.40, 0.15, 0.17, 0.15, 0.2, BLUE, GOLD],
+                 [3.4, 0.45, 0.13, 0.09, 0.18, 0.8, GOLD, RED],
+                 [4.4, 0.41, 0.18, 0.12, 0.14, 1.3, GREEN_BOX, WHITE],
+                 [5.4, 0.46, 0.12, 0.14, 0.12, 0.6, RED, WHITE]];
+  const AX = [0, 0, 2, 2, 1], SG = [1, -1, 1, -1, 1];
+  gifts.forEach(([ang, dist, w, h, d, rot, body, ribbon], g) => {
+    const half = [w / 2, h / 2, d / 2];
+    const cr = Math.cos(rot), sr = Math.sin(rot);
+    const bx = Math.cos(ang) * dist, by = h / 2, bz = Math.sin(ang) * dist;
+    const t0 = T_GIFTS[0] + g * (T_GIFTS[1] - T_GIFTS[0] - 0.45) / 5;
+    const emit = (lx, ly, lz, nx, ny, nz, col, kind) =>
+      push(cr * lx + sr * lz + bx, ly + by, -sr * lx + cr * lz + bz,
+           cr * nx + sr * nz, ny, -sr * nx + cr * nz, col[0], col[1], col[2], kind, t0, DROP);
+    const cnt = Math.floor(9000 * D * 2 * (w * h + h * d + w * d));
+    for (let i = 0; i < cnt; i++) {
+      const face = Math.floor(rnd() * 5), axis = AX[face], sign = SG[face];
+      const loc = [(rnd() * 2 - 1) * half[0], (rnd() * 2 - 1) * half[1], (rnd() * 2 - 1) * half[2]];
+      loc[axis] = sign * half[axis];
+      const n = [0, 0, 0]; n[axis] = sign;
+      const band = Math.abs(loc[0]) < 0.11 * w || Math.abs(loc[2]) < 0.11 * d;
+      emit(loc[0], loc[1], loc[2], n[0], n[1], n[2], band ? ribbon : body, band ? RIBBON : GIFT);
+    }
+    for (let i = 0; i < 160; i++) { // bow
+      const th = rnd() * TAU, side = i < 80 ? 1 : -1;
+      emit(side * (0.02 + 0.02 * Math.cos(th)), h / 2 + 0.02 + 0.02 * Math.sin(th), 0, 0, 1, 0.3, ribbon, RIBBON);
+    }
+  });
+}
+
+// ---------- ASCII screen ----------
+const grid = {
+  char: new Uint8Array(COLS * ROWS), col: new Float32Array(COLS * ROWS * 3),
+  glow: new Float32Array(COLS * ROWS * 3), tree: new Uint8Array(COLS * ROWS)
+};
+const zbuf = new Float32Array(COLS * ROWS);
+function put(X, Y, ch, cr, cg, cb, gr, gg, gb, tree) {
+  const c = (X / CW) | 0, r = (Y / CH) | 0;
+  if (!(X > -CW) || !(Y > -CH) || c < 0 || c >= COLS || r < 0 || r >= ROWS) return;
+  const i = r * COLS + c;
+  grid.char[i] = ch;
+  grid.col[i * 3] = cr; grid.col[i * 3 + 1] = cg; grid.col[i * 3 + 2] = cb;
+  if (gr !== undefined) { grid.glow[i * 3] = gr; grid.glow[i * 3 + 1] = gg; grid.glow[i * 3 + 2] = gb; }
+  if (tree) grid.tree[i] = 1;
+}
+
+class Snow {
+  constructor(n, speed, sway, ch, bright, sd) {
+    const old = seed; seed = sd * 1000 + 17;
+    this.n = n; this.c0 = []; this.r0 = []; this.v = []; this.ph = [];
+    for (let i = 0; i < n; i++) {
+      this.c0.push(rnd() * COLS); this.r0.push(rnd() * ROWS); this.v.push(uni(speed[0], speed[1])); this.ph.push(rnd() * TAU);
+    }
+    seed = old;
+    this.sway = sway; this.ch = CHAR_ID[ch]; this.bright = bright;
+  }
+  draw(t) {
+    for (let i = 0; i < this.n; i++) {
+      const r = mod(this.r0[i] + this.v[i] * t, ROWS);
+      const c = mod(this.c0[i] + this.sway * Math.sin(t * 0.8 + this.ph[i]), COLS);
+      const b = this.bright * (0.7 + 0.3 * Math.sin(t * 2 + this.ph[i]));
+      put((c + 0.5) * CW, (r + 0.5) * CH, this.ch, b * WHITE[0], b * WHITE[1], b * WHITE[2]);
+    }
+  }
+}
+
+// animate, light and project every visible point
+function shade(t, angle) {
+  const ca = Math.cos(angle), sa = Math.sin(angle);
+  zbuf.fill(-1e9);
+  const gch = grid.char, gcol = grid.col, gglow = grid.glow, gtree = grid.tree;
+  for (let i = 0; i < N; i++) {
+    const o = i * S, dt = t - F[o + 9];
+    if (dt < 0) continue;
+    const mode = M[i], kind = K[i];
+    let px = F[o], py = F[o + 1], pz = F[o + 2];
+    if (mode === POP) {
+      const s = easeBack(clamp(dt / 0.35, 0, 1)), cx = F[o + 10], cy = F[o + 11], cz = F[o + 12];
+      px = cx + (px - cx) * s; py = cy + (py - cy) * s; pz = cz + (pz - cz) * s;
+    } else if (mode === DROP) py += dropOffset(dt);
+    const x = px * ca + pz * sa, z = -px * sa + pz * ca, y = py - PIVOT;
+    const v = y * cosT - z * sinT, depth = z * cosT + y * sinT;
+    const f = CAM_D / (CAM_D - depth);
+    const X = CX + x * f * SCALE, Y = PIV_Y - v * f * SCALE;
+    if (X < 0 || Y < 0) continue;
+    const c = (X / CW) | 0, r = (Y / CH) | 0;
+    if (c >= COLS || r >= ROWS) continue;
+    const cell = r * COLS + c;
+    if (depth <= zbuf[cell]) continue; // nearer point already there
+    zbuf[cell] = depth;
+
+    // turned normal
+    const nx0 = F[o + 3], ny0 = F[o + 4], nz0 = F[o + 5];
+    const n1 = nx0 * ca + nz0 * sa, nzr = -nx0 * sa + nz0 * ca;
+    const n2 = ny0 * cosT - nzr * sinT, n3 = nzr * cosT + ny0 * sinT;
+    const mat = MAT[kind];
+    const ndl = Math.max(0, n1 * LD[0] + n2 * LD[1] + n3 * LD[2]);
+    let lum = mat[0] + mat[1] * ndl;
+    lum *= 0.5 + 0.5 * clamp(depth + 0.5, 0, 1);
+    let spec = 0;
+    if (mat[2] > 0) spec = mat[2] * Math.pow(clamp(n1 * HALF[0] + n2 * HALF[1] + n3 * HALF[2], 0, 1), 24);
+    const k = 0.25 + 0.95 * lum, sp = spec * 0.9;
+    const br = F[o + 6], bg = F[o + 7], bb = F[o + 8];
+    let cr = br * k + sp * WHITE[0], cg = bg * k + sp * WHITE[1], cb = bb * k + sp * WHITE[2];
+    let gr = 0, gg = 0, gb = 0;
+
+    if (kind === LIGHT) { // lights twinkle, then one pulse runs up the tree
+      const ph = F[o + 13];
+      let b = 0.55 + 0.45 * Math.sin(t * (2 + 3 * ph) + ph * TAU);
+      const q = (t - T_PULSE - 0.8 * py) / 0.18;
+      b += 1.2 * Math.exp(-q * q);
+      b *= clamp(dt / 0.25, 0, 1);
+      const extra = 0.4 * Math.max(b - 1, 0);
+      cr = br * b + extra; cg = bg * b + extra; cb = bb * b + extra;
+      gr = br * b * 0.8; gg = bg * b * 0.8; gb = bb * b * 0.8;
+      lum = b;
+    } else {
+      if (mode === STILL) { // new points flash white while they grow in
+        const a = clamp(dt / 0.3, 0, 1);
+        cr = cr * a + WHITE[0] * 0.7 * (1 - a); cg = cg * a + WHITE[1] * 0.7 * (1 - a); cb = cb * a + WHITE[2] * 0.7 * (1 - a);
+      }
+      if (kind === GARLAND && F[o + 13] > 0.93) {
+        const g = Math.pow(Math.max(0, Math.sin(t * 6 + F[o + 13] * 50)), 8);
+        cr += g * WHITE[0]; cg += g * WHITE[1]; cb += g * WHITE[2];
+        gr = g * GOLD[0] * 0.5; gg = g * GOLD[1] * 0.5; gb = g * GOLD[2] * 0.5;
+      }
+    }
+    gch[cell] = RAMP_ID[kind * 10 + clamp(Math.floor(lum * 10), 0, 9)];
+    const ci = cell * 3;
+    gcol[ci] = cr > 1 ? 1 : cr < 0 ? 0 : cr; gcol[ci + 1] = cg > 1 ? 1 : cg < 0 ? 0 : cg; gcol[ci + 2] = cb > 1 ? 1 : cb < 0 ? 0 : cb;
+    gglow[ci] = gr; gglow[ci + 1] = gg; gglow[ci + 2] = gb;
+    gtree[cell] = 1;
+  }
+}
+
+// five-pointed star drops on top, flashes and throws rays
+function drawStar(t, angle) {
+  const p = clamp((t - T_STAR) / 0.5, 0, 1);
+  const ca = Math.cos(angle), sa = Math.sin(angle);
+  const py = Y_STAR + 0.35 * Math.pow(1 - p, 3);
+  const y = py - PIVOT, depth = y * sinT, v = y * cosT, f = CAM_D / (CAM_D - depth);
+  const X = CX, Y = PIV_Y - v * f * SCALE;
+  const flash = p >= 1 ? Math.exp(-Math.max(0, t - T_STAR - 0.5) / 0.35) : 0;
+  const size = 26 * SCALE / 340 * (1 + 0.25 * flash);
+  const r0 = Math.floor((Y - size) / CH) - 1, r1 = Math.floor((Y + size) / CH) + 2;
+  const c0 = Math.floor((X - size) / CW) - 1, c1 = Math.floor((X + size) / CW) + 2;
+  const tw = 0.9 + 0.1 * Math.sin(t * 7);
+  const sc = GOLD.map((g, i) => clamp(g * tw + WHITE[i] * 0.6 * flash, 0, 1));
+  const sg = GOLD.map(g => g * (0.45 + 0.6 * flash));
+  for (let rr = r0; rr < r1; rr++) for (let cc = c0; cc < c1; cc++) {
+    const dx = (cc + 0.5) * CW - X, dy = Y - (rr + 0.5) * CH, dist = Math.hypot(dx, dy);
+    const k = mod(Math.atan2(dy, dx) - Math.PI / 2, TAU / 5) / (TAU / 5);
+    const edge = size * (0.42 + 0.58 * Math.abs(2 * k - 1));
+    if (dist <= edge) put((cc + 0.5) * CW, (rr + 0.5) * CH, dist < 0.35 * size ? CHAR_ID["@"] : CHAR_ID["*"],
+                          sc[0], sc[1], sc[2], sg[0], sg[1], sg[2], true);
+  }
+  for (let j = 0; j < 16; j++) {
+    const a = j * TAU / 16 + 0.05 * Math.sin(t);
+    const odd = j % 2, length = (odd ? 10 : 18) + (odd ? 40 : 90) * flash;
+    const ch = CHAR_ID["-/|\\"[Math.round(mod(a, Math.PI) / (Math.PI / 4)) % 4]];
+    const b = (0.35 + 0.65 * flash) * (0.8 + 0.2 * Math.sin(t * 5 + j));
+    for (let s = size + 4; s < size + 4 + length; s += CW * 0.6) {
+      const fade = 1 - (s - size) / (length + 8);
+      put(X + Math.cos(a) * s, Y - Math.sin(a) * s, ch,
+          clamp(GOLD[0] * fade * b + WHITE[0] * 0.3 * flash, 0, 1), clamp(GOLD[1] * fade * b + WHITE[1] * 0.3 * flash, 0, 1),
+          clamp(GOLD[2] * fade * b + WHITE[2] * 0.3 * flash, 0, 1),
+          GOLD[0] * fade * b * 0.5, GOLD[1] * fade * b * 0.5, GOLD[2] * fade * b * 0.5, true);
+    }
+  }
+}
+
+// ---------- drawing to canvas ----------
+const canvas = document.getElementById("c"), ctx = canvas.getContext("2d");
+const img = ctx.createImageData(W, H), bgTpl = new Uint8ClampedArray(W * H * 4);
+for (let i = 0; i < W * H; i++) { bgTpl[i * 4] = BG[0]; bgTpl[i * 4 + 1] = BG[1]; bgTpl[i * 4 + 2] = BG[2]; bgTpl[i * 4 + 3] = 255; }
+const glowC = document.createElement("canvas"); glowC.width = COLS; glowC.height = ROWS;
+const glowX = glowC.getContext("2d"), glowImg = glowX.createImageData(COLS, ROWS);
+const smallC = document.createElement("canvas"); smallC.width = Math.floor(COLS / 3); smallC.height = Math.floor(ROWS / 3);
+const smallX = smallC.getContext("2d");
+let atlas;
+
+function makeAtlas() { // pre-draw every character once as a small alpha mask
+  const c = document.createElement("canvas"); c.width = CW; c.height = CH;
+  const x = c.getContext("2d", { willReadFrequently: true });
+  let size = 5;
+  for (let s = 5; s < 80; s++) { x.font = s + "px " + MONO; if (x.measureText("M").width <= CW) size = s; }
+  x.font = size + "px " + MONO; x.fillStyle = "#fff"; x.textAlign = "center"; x.textBaseline = "alphabetic";
+  const a = new Float32Array(CHARSET.length * CW * CH);
+  for (let i = 1; i < CHARSET.length; i++) {
+    x.clearRect(0, 0, CW, CH);
+    x.fillText(CHARSET[i], CW / 2, Math.floor(0.82 * CH));
+    const d = x.getImageData(0, 0, CW, CH).data;
+    for (let p = 0; p < CW * CH; p++) a[i * CW * CH + p] = d[p * 4 + 3] / 255;
+  }
+  return a;
+}
+
+function compose() { // stamp all characters, then add a soft glow
+  const d = img.data; d.set(bgTpl);
+  const gch = grid.char, gcol = grid.col, CC = CW * CH;
+  for (let r = 0; r < ROWS; r++) for (let c = 0; c < COLS; c++) {
+    const cell = r * COLS + c, ch = gch[cell];
+    if (!ch) continue;
+    const cr = gcol[cell * 3] * 255, cg = gcol[cell * 3 + 1] * 255, cb = gcol[cell * 3 + 2] * 255;
+    for (let py = 0; py < CH; py++) {
+      let o = ((r * CH + py) * W + c * CW) * 4, a = ch * CC + py * CW;
+      for (let px = 0; px < CW; px++, o += 4) {
+        const al = atlas[a + px];
+        if (al > 0) { d[o] = Math.min(255, d[o] + al * cr); d[o + 1] = Math.min(255, d[o + 1] + al * cg); d[o + 2] = Math.min(255, d[o + 2] + al * cb); }
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  const gd = glowImg.data, gg = grid.glow;
+  for (let i = 0; i < COLS * ROWS; i++) {
+    gd[i * 4] = Math.min(255, gg[i * 3] * 255); gd[i * 4 + 1] = Math.min(255, gg[i * 3 + 1] * 255);
+    gd[i * 4 + 2] = Math.min(255, gg[i * 3 + 2] * 255); gd[i * 4 + 3] = 255;
+  }
+  glowX.putImageData(glowImg, 0, 0);
+  smallX.imageSmoothingEnabled = true; smallX.drawImage(glowC, 0, 0, smallC.width, smallC.height);
+  ctx.imageSmoothingEnabled = true; ctx.globalCompositeOperation = "lighter";
+  ctx.globalAlpha = 0.9; ctx.drawImage(glowC, 0, 0, W, H);
+  ctx.globalAlpha = 0.6; ctx.drawImage(smallC, 0, 0, W, H);
+  ctx.globalAlpha = 1; ctx.globalCompositeOperation = "source-over";
+}
+
+function drawMessage(t) {
+  ctx.font = "bold 30px " + MONO; ctx.textBaseline = "middle"; ctx.textAlign = "left";
+  const mw = ctx.measureText("M").width, step = mw + 6;
+  const shown = Math.min(MESSAGE.length, Math.floor((t - T_MSG) * 10) + 1);
+  const x0 = (W - step * (MESSAGE.length - 1) - mw) / 2, tints = [RED, GOLD, GREEN_L];
+  for (let i = 0; i < shown; i++) {
+    const chr = MESSAGE[i]; if (chr === " ") continue;
+    const tint = tints[(i + Math.floor(t * 1.5)) % 3], b = 0.85 + 0.15 * Math.sin(t * 5 + i);
+    ctx.fillStyle = "rgb(" + tint.map(v => Math.floor(255 * clamp(v * b + 0.15, 0, 1))).join(",") + ")";
+    ctx.fillText(chr, x0 + i * step, MSG_ROW * CH);
+  }
+}
+
+function drawHud(angle, lights, letters) {
+  ctx.font = "12px " + MONO; ctx.textBaseline = "top"; ctx.textAlign = "left";
+  ctx.fillStyle = "rgb(154,161,171)";
+  const deg = (mod(angle * 180 / Math.PI, 360)).toFixed(1).padStart(5);
+  ctx.fillText("rotation " + deg + "°   lights " + String(lights).padStart(3) + "   letters " + letters.toLocaleString("en-US"), 14, HUD_Y);
+  ctx.fillStyle = "rgb(74,222,128)";
+  ctx.fillText("@pycode.hubb", 634 - ctx.measureText("@pycode.hubb").width, HUD_Y);
+}
+
+let snowFar, snowNear;
+function render(t) {
+  const angle = ROT_SPEED * t;
+  grid.char.fill(0); grid.col.fill(0); grid.glow.fill(0); grid.tree.fill(0);
+  snowFar.draw(t);
+  shade(t, angle);
+  if (t >= T_STAR) drawStar(t, angle);
+  let letters = 0; for (let i = 0; i < grid.tree.length; i++) letters += grid.tree[i];
+  snowNear.draw(t);
+  compose();
+  if (t >= T_MSG) drawMessage(t);
+  let lights = 0; for (const l of lightT0) if (l <= t) lights++;
+  drawHud(angle, lights, letters);
+}
+
+// ---------- main ----------
+function fit() {
+  const s = Math.min(innerWidth / W, innerHeight / H);
+  canvas.style.width = Math.floor(W * s) + "px"; canvas.style.height = Math.floor(H * s) + "px";
+}
+addEventListener("resize", fit); fit();
+
+let t = 0, paused = false, last = performance.now();
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000); last = now;
+  if (!paused) t = (t + dt) % LOOP;
+  render(t);
+  requestAnimationFrame(frame);
+}
+function togglePause() { paused = !paused; }
+addEventListener("keydown", e => {
+  if (e.code === "Space") { e.preventDefault(); togglePause(); }
+  if (e.key === "r" || e.key === "R") t = 0;
+});
+canvas.addEventListener("click", togglePause);
+
+setTimeout(() => {
+  build(DENSITY);
+  F = F.slice(0, N * S); K = K.slice(0, N); M = M.slice(0, N);
+  atlas = makeAtlas();
+  snowFar = new Snow(Math.floor(COLS * ROWS / 48), [1.5, 3.0], 0.6, ".", 0.45, 1);
+  snowNear = new Snow(45, [5.0, 8.0], 1.5, "*", 0.85, 2);
+  document.getElementById("load").remove();
+  setTimeout(() => document.getElementById("hint").style.opacity = 0, 7000);
+  last = performance.now();
+  requestAnimationFrame(frame);
+}, 30);
+</script>
+</body>
+</html>
